@@ -11,6 +11,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <random>
@@ -35,13 +36,16 @@
 #ifdef __linux__
 namespace {
 thread_local int coroutine_allocations_until_failure = 0;
-}
+// Coroutine frames allocated by this thread.
+thread_local int64_t coroutine_allocations = 0;
+}  // namespace
 
 extern "C" void*
 __real_folly_coro_async_malloc(std::size_t size);
 
 extern "C" void*
 __wrap_folly_coro_async_malloc(std::size_t size) {
+    ++coroutine_allocations;
     if (coroutine_allocations_until_failure > 0 && --coroutine_allocations_until_failure == 0) {
         throw std::bad_alloc();
     }
@@ -3511,4 +3515,335 @@ TEST(CacheSlotBorrowTest, TryBorrowCellReturnsResidentCellAfterWarmup) {
         auto accessor = cache_slot->PinOneCellDirect(nullptr, uid);
         EXPECT_EQ(borrowed, accessor->get_cell_of(uid));
     }
+}
+
+// PinCells() on cells that are LOADED or CACHED pins them before it returns, without a coroutine.
+
+namespace {
+
+double
+HitBytes() {
+    return monitor::cache_cell_access_hit_bytes_total(CellDataType::OTHER, StorageType::MEMORY).Value();
+}
+
+double
+MissBytes() {
+    return monitor::cache_cell_access_miss_bytes_total(CellDataType::OTHER, StorageType::MEMORY).Value();
+}
+
+double
+AccessEvents() {
+    return monitor::cache_access_event_total(CellDataType::OTHER, StorageType::MEMORY).Value();
+}
+
+int64_t
+CoroutineFrames() {
+#ifdef __linux__
+    return coroutine_allocations;
+#else
+    return 0;
+#endif
+}
+
+}  // namespace
+
+TEST_F(CacheSlotTest, PinCellsOnResidentCellsIsReadyWithOrdinaryAccounting) {
+    // uid 10 and 11 -> cid 0 (50 bytes), uid 20 -> cid 1 (150 bytes).
+    const ResourceUsage size_01{50 + 150, 0};
+    ASSERT_NE(cache_slot_->PinCellsDirect(nullptr, {10, 20}), nullptr);
+    ASSERT_EQ(translator_->GetCellsCallCount(), 1);
+    ASSERT_EQ(DListTestFriend::get_used_memory(*dlist_), size_01);
+    ASSERT_EQ(DListTestFriend::get_evictable_memory(*dlist_), size_01);
+
+    // Reference: the coroutine path on the same resident cells.
+    milvus::OpContext ordinary_ctx;
+    const auto hits_before_ordinary = HitBytes();
+    auto ordinary = cache_slot_->PinCellsDirect(&ordinary_ctx, {10, 11, 20});
+    const auto ordinary_hits = HitBytes() - hits_before_ordinary;
+    const auto ordinary_evictable = DListTestFriend::get_evictable_memory(*dlist_);
+    ordinary.reset();
+    EXPECT_EQ(ordinary_hits, 200);
+    EXPECT_EQ(ordinary_evictable, ResourceUsage{});
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), size_01);
+
+    milvus::OpContext ctx;
+    const auto hits_before = HitBytes();
+    const auto misses_before = MissBytes();
+    const auto events_before = AccessEvents();
+    const auto frames_before = CoroutineFrames();
+    auto future = cache_slot_->PinCells(&ctx, {10, 11, 20});
+    ASSERT_TRUE(future.isReady());
+    EXPECT_EQ(CoroutineFrames(), frames_before);
+    auto accessor = std::move(future).get();
+    ASSERT_NE(accessor, nullptr);
+    ASSERT_NE(accessor->get_cell_of(10), nullptr);
+    EXPECT_EQ(accessor->get_cell_of(10)->data, 0);
+    EXPECT_EQ(accessor->get_cell_of(11), accessor->get_cell_of(10));
+    ASSERT_NE(accessor->get_cell_of(20), nullptr);
+    EXPECT_EQ(accessor->get_cell_of(20)->data, 10);
+
+    EXPECT_EQ(HitBytes() - hits_before, ordinary_hits);
+    EXPECT_EQ(MissBytes(), misses_before);
+    EXPECT_EQ(AccessEvents() - events_before, 1);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), ordinary_ctx.storage_usage.scanned_total_bytes.load());
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
+    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 0);
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ordinary_evictable);
+    EXPECT_EQ(translator_->GetCellsCallCount(), 1);
+
+    // A second pin of a pinned cell neither freezes it again nor changes the accounting on release.
+    auto second = SemiInlineGet(cache_slot_->PinCells(nullptr, {20}));
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage{});
+    accessor.reset();
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(50, 0));
+    second.reset();
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), size_01);
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), size_01);
+    EXPECT_TRUE(cache_slot_->ManualEvict(0));
+    EXPECT_TRUE(cache_slot_->ManualEvict(1));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, PinCellsWithANonResidentCellReleasesResidentPinsAndLoadsLazily) {
+    ASSERT_NE(cache_slot_->PinCellsDirect(nullptr, {10}), nullptr);
+    ASSERT_EQ(translator_->GetCellsCallCount(), 1);
+    ASSERT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(50, 0));
+    translator_->ResetCounters();
+
+    milvus::OpContext ctx;
+    const auto hits_before = HitBytes();
+    const auto misses_before = MissBytes();
+    const auto events_before = AccessEvents();
+    const auto frames_before = CoroutineFrames();
+    // cid 0 is resident, cid 1 (uid 20) is not.
+    auto future = cache_slot_->PinCells(&ctx, {10, 20});
+    EXPECT_FALSE(future.isReady());
+    // Nothing is loaded and no pin is held until the future is driven.
+    EXPECT_EQ(translator_->GetCellsCallCount(), 0);
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(50, 0));
+    EXPECT_FALSE(cache_slot_->IsCached(1));
+    EXPECT_EQ(HitBytes(), hits_before);
+    EXPECT_EQ(AccessEvents() - events_before, 1);
+
+    auto accessor = SemiInlineGet(std::move(future));
+    EXPECT_GT(CoroutineFrames(), frames_before);
+    ASSERT_NE(accessor->get_cell_of(10), nullptr);
+    ASSERT_NE(accessor->get_cell_of(20), nullptr);
+    EXPECT_EQ(accessor->get_cell_of(20)->data, 10);
+    ASSERT_EQ(translator_->GetCellsCallCount(), 1);
+    EXPECT_EQ(translator_->GetRequestedCids()[0], std::vector<cid_t>{1});
+    EXPECT_EQ(HitBytes() - hits_before, 50);
+    EXPECT_EQ(MissBytes() - misses_before, 150);
+    EXPECT_EQ(AccessEvents() - events_before, 1);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
+    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 150);
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage{});
+
+    accessor.reset();
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(200, 0));
+    EXPECT_TRUE(cache_slot_->ManualEvictAll());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, PinCellsOnOutOfRangeIdKeepsFailingThroughTheFuture) {
+    ASSERT_NE(cache_slot_->PinCellsDirect(nullptr, {10}), nullptr);
+    // uid 99 maps to cid 5, which is out of range.
+    auto future = cache_slot_->PinCells(nullptr, {10, 99});
+    EXPECT_FALSE(future.isReady());
+    EXPECT_THROW(SemiInlineGet(std::move(future)), milvus::SegcoreError);
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(50, 0));
+    EXPECT_TRUE(cache_slot_->ManualEvict(0));
+}
+
+TEST_F(CacheSlotTest, ResidentPinFromPinCellsPreventsEviction) {
+    // Cells 3 (200 bytes) and 1 (150 bytes) do not fit together.
+    dlist_->UpdateLowWatermark(ResourceUsage(200, 0));
+    dlist_->UpdateHighWatermark(ResourceUsage(250, 0));
+    ASSERT_TRUE(dlist_->UpdateMaxLimit(ResourceUsage(300, 0)));
+    ASSERT_NE(cache_slot_->PinCellsDirect(nullptr, {40}), nullptr);
+    ASSERT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(200, 0));
+
+    auto future = cache_slot_->PinCells(nullptr, {40});
+    ASSERT_TRUE(future.isReady());
+    auto pinned = std::move(future).get();
+    TestCell* cell = pinned->get_cell_of(40);
+    ASSERT_NE(cell, nullptr);
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage{});
+
+    // Loading cell 1 needs the space of cell 3, which is pinned, so the reservation times out.
+    EXPECT_THROW(cache_slot_->PinCellsDirect(nullptr, {20}, std::chrono::milliseconds(50)), milvus::SegcoreError);
+    ASSERT_TRUE(cache_slot_->IsCached(3));
+    ASSERT_EQ(pinned->get_cell_of(40), cell);
+    EXPECT_EQ(cell->data, 30);
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage(200, 0));
+    EXPECT_FALSE(cache_slot_->IsCached(1));
+
+    pinned.reset();
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist_), ResourceUsage(200, 0));
+    auto loaded = cache_slot_->PinCellsDirect(nullptr, {20}, std::chrono::milliseconds(5000));
+    ASSERT_NE(loaded->get_cell_of(20), nullptr);
+    EXPECT_FALSE(cache_slot_->IsCached(3));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage(150, 0));
+}
+
+TEST_F(CoroutineCacheTest, PinCellsDuringALoadWaitsForThatLoad) {
+    auto gate = std::make_shared<CacheLoadGate>();
+    auto slot = MakeSlot(gate);
+    auto unblock = folly::makeGuard([gate] { gate->finish.post(); });
+    auto loader = std::async(std::launch::async, [&] { return slot->PinCellsDirect(nullptr, {0}); });
+    ASSERT_EQ(gate->started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_FALSE(slot->IsCached(0));
+
+    // The cell is LOADING: PinCells must not hand out a pin before the load publishes the cell.
+    auto future = slot->PinCells(nullptr, {0});
+    EXPECT_FALSE(future.isReady());
+    folly::CPUThreadPoolExecutor executor(1);
+    auto waiting = std::move(future).via(&executor);
+    ExpectExecutorProgress(executor);
+    EXPECT_FALSE(waiting.isReady());
+
+    gate->finish.post();
+    auto first = loader.get();
+    auto second = std::move(waiting).get();
+    ASSERT_NE(first->get_cell_of(0), nullptr);
+    EXPECT_EQ(second->get_cell_of(0), first->get_cell_of(0));
+    EXPECT_EQ(gate->calls, 1);
+    executor.join();
+
+    // Now resident: the next PinCells is ready at once and returns the same cell.
+    auto third = slot->PinCells(nullptr, {0});
+    ASSERT_TRUE(third.isReady());
+    EXPECT_EQ(std::move(third).get()->get_cell_of(0), first->get_cell_of(0));
+    EXPECT_EQ(gate->calls, 1);
+}
+
+// Pins, loads and evictions of the same cells race. Every accessor must keep its cells resident
+// until it is released, and the accounting must be balanced once all pins are gone.
+TEST(CacheSlotResidentPinConcurrencyTest, PinLoadAndEvictRace) {
+    // 8 cells, room for 7: loads evict unpinned cells. At most 3 threads x 2 cells are pinned or
+    // loading at a time, so a reservation can always be met by eviction.
+    constexpr int kCells = 8;
+    constexpr int64_t kCellBytes = 60;
+    const ResourceUsage big_limit{7 * kCellBytes, 0};
+    const ResourceUsage small_limit{3 * kCellBytes, 0};
+    const ResourceUsage watermark{kCellBytes, 0};
+    auto dlist = std::make_shared<DList>(true, big_limit, watermark, watermark, EvictionConfig{0, false, 600});
+    std::vector<std::pair<cid_t, int64_t>> cell_sizes;
+    std::unordered_map<cl_uid_t, cid_t> uid_to_cid;
+    for (int i = 0; i < kCells; ++i) {
+        cell_sizes.emplace_back(i, kCellBytes);
+        uid_to_cid[i] = i;
+    }
+    auto slot = std::make_shared<CacheSlot<TestCell>>(
+        std::make_unique<MockTranslator>(cell_sizes, uid_to_cid, "race_slot", StorageType::MEMORY,
+                                         /*for_concurrent_test=*/true),
+        dlist.get(), true, true, true, std::chrono::seconds(30), std::chrono::milliseconds(0));
+
+    constexpr int kPinThreads = 3;
+    const auto duration = std::chrono::seconds(3);
+    std::atomic<bool> stop{false};
+    std::atomic<int64_t> ready{0};
+    std::atomic<int64_t> not_ready{0};
+    std::atomic<int64_t> direct{0};
+    std::atomic<int64_t> evictions{0};
+    std::atomic<int> failures{0};
+
+    auto check = [&](const std::shared_ptr<CellAccessor<TestCell>>& accessor, const std::vector<cl_uid_t>& uids,
+                     const char* where) {
+        for (auto uid : uids) {
+            TestCell* cell = accessor ? accessor->get_cell_of(uid) : nullptr;
+            if (cell == nullptr || cell->cid != uid || cell->data != uid * 10) {
+                if (failures.fetch_add(1) < 10) {
+                    ADD_FAILURE() << where << ": cell of uid " << uid << " is not resident or wrong";
+                }
+                return;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kPinThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::mt19937 gen(1000 + t);
+            std::uniform_int_distribution<int> cell_dist(0, kCells - 1);
+            std::uniform_int_distribution<int> mode_dist(0, 9);
+            while (!stop.load(std::memory_order_relaxed)) {
+                std::vector<cl_uid_t> uids{cell_dist(gen)};
+                if (mode_dist(gen) < 3) {
+                    auto other = cell_dist(gen);
+                    if (other != uids[0]) {
+                        uids.push_back(other);
+                    }
+                }
+                try {
+                    std::shared_ptr<CellAccessor<TestCell>> accessor;
+                    const int mode = mode_dist(gen);
+                    if (mode < 7) {
+                        auto future = slot->PinCells(nullptr, uids);
+                        (future.isReady() ? ready : not_ready).fetch_add(1);
+                        accessor = SemiInlineGet(std::move(future));
+                    } else if (mode < 9) {
+                        accessor = folly::coro::blockingWait(AwaitPin(slot->PinCells(nullptr, uids)));
+                    } else {
+                        direct.fetch_add(1);
+                        accessor = slot->PinCellsDirect(nullptr, uids);
+                    }
+                    check(accessor, uids, "after pin");
+                    for (int i = 0; i < 20; ++i) {
+                        std::this_thread::yield();
+                    }
+                    check(accessor, uids, "while pinned");
+                } catch (const std::exception& e) {
+                    if (failures.fetch_add(1) < 10) {
+                        ADD_FAILURE() << "pin failed: " << e.what();
+                    }
+                }
+            }
+        });
+    }
+    // Also evict unpinned cells outside of any load by shrinking the limit, then restore it.
+    threads.emplace_back([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (dlist->UpdateMaxLimit(small_limit)) {
+                evictions.fetch_add(1);
+            }
+            std::this_thread::yield();
+            // Restoring the limit can fail for a moment: a finished load is counted as loaded before its
+            // loading reservation is released.
+            while (!dlist->UpdateMaxLimit(big_limit)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::this_thread::sleep_for(duration);
+    stop = true;
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    EXPECT_EQ(failures.load(), 0);
+    // Both the resident path and the loading path ran, and eviction raced with them.
+    EXPECT_GT(ready.load(), 0);
+    EXPECT_GT(not_ready.load(), 0);
+    EXPECT_GT(direct.load(), 0);
+    EXPECT_GT(evictions.load(), 0);
+    std::cout << "ready=" << ready << " not_ready=" << not_ready << " direct=" << direct
+              << " limit_shrinks=" << evictions << std::endl;
+
+    // No pin is left: every resident cell is evictable, and nothing is loading.
+    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist), DListTestFriend::get_used_memory(*dlist));
+    if (DListTestFriend::get_used_memory(*dlist).AnyGTZero()) {
+        DListTestFriend::verify_integrity(dlist.get());
+    }
+    for (cid_t cid = 0; cid < kCells; ++cid) {
+        if (slot->IsCached(cid)) {
+            EXPECT_TRUE(slot->ManualEvict(cid)) << "cid " << cid << " is still pinned";
+        }
+    }
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
+    EXPECT_EQ(DListTestFriend::get_evictable_memory(*dlist), ResourceUsage{});
 }

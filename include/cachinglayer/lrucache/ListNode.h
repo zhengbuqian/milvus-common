@@ -18,6 +18,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <variant>
 
 #include "cachinglayer/Utils.h"
@@ -71,6 +72,13 @@ class ListNode {
     //   The node will not be pinned until the future is ready.
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
+
+    // Pins the node only if it is LOADED or CACHED, with the effects pin() has on such a node: the pin count is
+    // incremented under the node lock, which eviction also holds when it checks the pin count, and a CACHED node
+    // that had no pin leaves the evictable size. Returns std::nullopt and changes nothing if the node is
+    // NOT_LOADED or LOADING; the caller then uses pin().
+    std::optional<NodePin>
+    try_pin_loaded();
 
     const ResourceUsage&
     loaded_size() const;

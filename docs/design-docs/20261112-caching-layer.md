@@ -1,6 +1,6 @@
 # Caching Layer Design and Usage
 
-- Last updated: 2026-11-12
+- Last updated: 2026-12-19
 - Implementation baseline: `a88c21f` on `master`
 - Scope: current architecture, usage contracts, and considerations for extending the caching layer
 
@@ -79,7 +79,7 @@ Completing a Folly promise/future can run continuations inline. Notifications an
 
 Asynchronous API contracts also matter:
 
-- `PinCells()` retains the Slot and resolved IDs in its future. Loading starts when the future is awaited or driven. A borrowed `OpContext` must outlive completion.
+- `PinCells()` resolves IDs when it is called. If every requested cell is `LOADED` or `CACHED`, it pins them before it returns, without a coroutine, and returns a ready future that holds the accessor. Each such pin is taken under the node lock with the effects of step 2 above, so eviction and a concurrent load of the same node are excluded as on the ordinary path, and the hit and storage-usage accounting is the same. If any cell is `NOT_LOADED` or `LOADING`, the pins taken so far are released and the call takes the ordinary path: the future retains the Slot and resolved IDs, and loading starts when the future is awaited or driven. A borrowed `OpContext` must outlive completion.
 - The default `get_cells_async()` calls synchronous `get_cells()`; it does not automatically offload blocking I/O. Overrides must await/offload appropriately and drain issued work before returning or throwing.
 - `Pin*Direct()` and synchronous creation block. Do not occupy an executor needed by the load itself, which can exhaust the workers required for progress.
 - Call Warmup once before ordinary pinning. Background warmup overrides the runtime load priority to LOW for priority-aware translators. It uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution with the caller's priority.

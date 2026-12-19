@@ -159,16 +159,21 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     }
 
     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
-    /// Loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
+    /// If every cell is LOADED or CACHED, the cells are pinned before this returns and the future is ready.
+    /// Otherwise loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
     PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
         if (skip_pin_.load(std::memory_order_acquire)) {
             return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(),
                                                          std::vector<internal::ListNode::NodePin>());
         }
-        return folly::makeSemiFutureWith([&] {
+        return folly::makeSemiFutureWith([&]() -> folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>> {
             RecordAccessEvent();
-            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_).semi();
+            auto cids = ResolveCellIds(uids);
+            if (auto accessor = TryPinLoadedCells(ctx, cids)) {
+                return folly::makeSemiFuture(std::move(accessor));
+            }
+            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids), loading_timeout_).semi();
         });
     }
 
@@ -321,6 +326,35 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         involved_cids_vec.reserve(involved_cids.size());
         std::copy(involved_cids.begin(), involved_cids.end(), std::back_inserter(involved_cids_vec));
         return involved_cids_vec;
+    }
+
+    // Pins cids without a coroutine if every cell is LOADED or CACHED. Each pin is taken by
+    // ListNode::try_pin_loaded(), which follows the locking of pin() for such a cell, and the hit and storage-usage
+    // accounting is the one PinInternal() records for resident cells. Returns nullptr and holds no pin if a cid is
+    // out of range or a cell is NOT_LOADED or LOADING; the caller then uses PinCellsImpl(), which reports the range
+    // error or loads the cell. Pins taken before such a cell is found are released first.
+    std::shared_ptr<CellAccessor<CellT>>
+    TryPinLoadedCells(OpContext* ctx, const std::vector<cid_t>& cids) {
+        std::vector<internal::ListNode::NodePin> pins;
+        pins.reserve(cids.size());
+        for (const auto cid : cids) {
+            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
+                return nullptr;
+            }
+            auto pin = cells_[cid]->try_pin_loaded();
+            if (!pin) {
+                return nullptr;
+            }
+            pins.push_back(std::move(*pin));
+        }
+        for (const auto cid : cids) {
+            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
+                .Increment(cells_[cid]->local_storage_bytes());
+        }
+        if (ctx && storage_usage_tracking_enabled_) {
+            ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
+        }
+        return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(pins));
     }
 
     // Values live in the coroutine frame, including before its first execution.

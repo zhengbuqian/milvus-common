@@ -155,6 +155,21 @@ ListNode::pin() {
         true, load_promise_->getSemiFuture().deferValue([p = std::move(p)](auto&&) mutable { return std::move(p); }));
 }
 
+std::optional<ListNode::NodePin>
+ListNode::try_pin_loaded() {
+    // Same lock and the same effects as the LOADED/CACHED cases of pin().
+    std::shared_lock<std::shared_mutex> lock(mtx_);
+    if (state_ != State::LOADED && state_ != State::CACHED) {
+        return std::nullopt;
+    }
+    auto old_pin_count = pin_count_.fetch_add(1);
+    if (state_ == State::CACHED && old_pin_count == 0) {
+        // node became inevictable, freeze it if it is in dlist
+        dlist_->freezeItem(this, loaded_size_);
+    }
+    return NodePin(this);
+}
+
 void
 ListNode::set_error(folly::exception_wrapper error) {
     std::unique_ptr<folly::SharedPromise<folly::Unit>> promise = nullptr;
